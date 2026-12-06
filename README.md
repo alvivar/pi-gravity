@@ -27,7 +27,7 @@ Then run `/reload` inside Pi (or start a new session) and verify the models are 
 pi --list-models agy
 ```
 
-Select any `agy/*` model reported for your account via `/model`.
+Select any `agy/*` model reported for your account via `/model`, or run `/agy-usage` anytime to check your Antigravity 5-hour and weekly quota without leaving Pi.
 
 ### Configuration
 
@@ -56,6 +56,7 @@ Pi remains the source of truth for the conversation tree. After each `agy` turn,
 - `agy`'s live window occupancy (`usage_update.used`) is reported to Pi's context meter, so auto-compaction in `agy` lowers Pi's meter automatically instead of triggering duplicate compaction.
 - On multi-round turns where `agy`'s cumulative prompt tokens exceed current window occupancy, `pi-gravity` aligns the assistant message's prompt buckets with `usage_update.used` (so Pi's overflow detector never misfires) and records the remaining multi-round delta via Pi's `pi.appendUsage()` so footer and `/session` token totals stay exact.
 - Pi's `/compact` and `/tree` branch summaries run as isolated one-off summary calls (Pi extension tools are omitted, the prompt instructs `agy` not to invoke its native tools on a best-effort basis, the temporary ACP session is closed immediately, and sync state is untouched). On the next chat turn, `agy` starts a fresh session seeded with Pi's pinned summary.
+- `/agy-usage` runs `agy usage --json` in the background and prints your remaining 5-hour and weekly quota bars and reset timers directly in Pi without consuming tokens or starting a conversation.
 
 ---
 
