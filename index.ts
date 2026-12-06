@@ -49,6 +49,7 @@ const BASE_URL = "acp://pi-gravity";
 const CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 const SYNC_ENTRY_TYPE = "pi-gravity-sync";
 const ACTIONS_ENTRY_TYPE = "pi-gravity-actions";
+const USAGE_KIND = "agy_rounds";
 const WIDGET_KEY = "pi-gravity-live";
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 // Prefix of Pi's SUMMARIZATION_SYSTEM_PROMPT used by /compact and /tree branch summarization.
@@ -225,14 +226,17 @@ function toNonNegInt(value: unknown): number {
 }
 
 /**
- * Map agy's session/prompt usage into Pi's single-request Usage shape.
- * Because agy runs internal tool loops inside one prompt, res.usage can be cumulative across
- * rounds; scaling prompt buckets down to usage_update.used keeps Pi's silent-overflow check
- * (input + cacheRead > contextWindow) and cache-miss stats aligned with real window occupancy,
- * at the trade-off that Pi's footer session totals reflect per-turn occupancy rather than
- * cumulative multi-round prompt tokens (cost is $0 either way).
+ * Split agy's session/prompt usage into:
+ *  - `usage`: window-occupancy-aligned usage attached to the AssistantMessage so Pi's
+ *    silent-overflow check (input + cacheRead > contextWindow) and cache-miss stats reflect
+ *    real window occupancy instead of cumulative multi-round tool-loop totals.
+ *  - `extraUsage`: the omitted multi-round prompt delta recorded via Pi's `pi.appendUsage()`,
+ *    keeping footer and `/session` token totals exact without affecting overflow checks.
  */
-export function normalizeAgyUsage(rawUsage: any, contextUsed?: number): AssistantMessage["usage"] {
+export function splitAgyUsage(
+	rawUsage: any,
+	contextUsed?: number,
+): { usage: AssistantMessage["usage"]; extraUsage?: AssistantMessage["usage"] } {
 	const u = rawUsage ?? {};
 	const rawInput = toNonNegInt(u.inputTokens);
 	const output = toNonNegInt(u.outputTokens) + toNonNegInt(u.thoughtTokens);
@@ -243,23 +247,45 @@ export function normalizeAgyUsage(rawUsage: any, contextUsed?: number): Assistan
 	let input = rawInput;
 	let cacheRead = rawCacheRead;
 	let cacheWrite = rawCacheWrite;
+	let extraUsage: AssistantMessage["usage"] | undefined;
 	const rawPrompt = rawInput + rawCacheRead + rawCacheWrite;
 	if (used > 0 && rawPrompt > used) {
 		const scale = used / rawPrompt;
 		input = Math.floor(rawInput * scale);
 		cacheRead = Math.floor(rawCacheRead * scale);
 		cacheWrite = Math.floor(rawCacheWrite * scale);
+		const extraInput = rawInput - input;
+		const extraCacheRead = rawCacheRead - cacheRead;
+		const extraCacheWrite = rawCacheWrite - cacheWrite;
+		const extraTotal = extraInput + extraCacheRead + extraCacheWrite;
+		if (extraTotal > 0) {
+			extraUsage = {
+				input: extraInput,
+				output: 0,
+				cacheRead: extraCacheRead,
+				cacheWrite: extraCacheWrite,
+				totalTokens: extraTotal,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			};
+		}
 	}
 
 	const totalTokens = used > 0 ? used : toNonNegInt(u.totalTokens) || rawPrompt + output;
 	return {
-		input,
-		output,
-		cacheRead,
-		cacheWrite,
-		totalTokens,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		usage: {
+			input,
+			output,
+			cacheRead,
+			cacheWrite,
+			totalTokens,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		extraUsage,
 	};
+}
+
+export function normalizeAgyUsage(rawUsage: any, contextUsed?: number): AssistantMessage["usage"] {
+	return splitAgyUsage(rawUsage, contextUsed).usage;
 }
 
 function createEmptyAssistantMessage(model: Model<Api>): AssistantMessage {
@@ -935,11 +961,43 @@ export default function (pi: ExtensionAPI) {
 
 				const finalStream = turn.stream;
 				const finalOutput = turn.output;
-				if (!finalStream) return;
+				if (!finalStream) {
+					// Turn was cancelled while paused awaiting a Pi MCP toolResult: no final assistant
+					// message will carry usage, so record the full ACP-reported usage directly.
+					if (!shuttingDown && res?.usage) {
+						const fullUsage = splitAgyUsage(res.usage).usage;
+						if (fullUsage.input + fullUsage.output + fullUsage.cacheRead + fullUsage.cacheWrite > 0) {
+							try {
+								pi.appendUsage({
+									kind: USAGE_KIND,
+									provider: PROVIDER_NAME,
+									model: model.id,
+									usage: fullUsage,
+								});
+							} catch (err: any) {
+								const msg = err instanceof Error ? err.message : String(err);
+								const warning = `Failed to record cancelled agy usage: ${msg}`;
+								if (activeCtx?.hasUI) activeCtx.ui.notify(warning, "warning");
+								else process.stderr.write(`[pi-gravity] ${warning}\n`);
+							}
+						}
+					}
+					return;
+				}
 
 				closeOpenBlock(turn);
 
-				finalOutput.usage = normalizeAgyUsage(res?.usage, turn.contextUsed);
+				const { usage, extraUsage } = splitAgyUsage(res?.usage, turn.contextUsed);
+				finalOutput.usage = usage;
+
+				if (extraUsage) {
+					pi.appendUsage({
+						kind: USAGE_KIND,
+						provider: PROVIDER_NAME,
+						model: model.id,
+						usage: extraUsage,
+					});
+				}
 
 				const aborted = turn.signal?.aborted ?? false;
 				const stopReason = aborted ? "aborted" : mapStopReason(res?.stopReason);
