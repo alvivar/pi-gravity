@@ -629,6 +629,14 @@ export default function (pi: ExtensionAPI) {
 		else process.stderr.write(`[pi-gravity] ${message}\n`);
 	}
 
+	function recordUsage(modelId: string, usage: AssistantMessage["usage"], description: string): void {
+		try {
+			pi.appendUsage({ kind: USAGE_KIND, provider: PROVIDER_NAME, model: modelId, usage });
+		} catch (err) {
+			warn(`Failed to record ${description}: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+
 	function isToolFinished(t: AgyToolRecord): boolean {
 		return t.status === "completed" || t.status === "failed";
 	}
@@ -1125,19 +1133,7 @@ export default function (pi: ExtensionAPI) {
 					if (!shuttingDown && res?.usage) {
 						const fullUsage = splitAgyUsage(res.usage).usage;
 						if (fullUsage.input + fullUsage.output + fullUsage.cacheRead + fullUsage.cacheWrite > 0) {
-							try {
-								pi.appendUsage({
-									kind: USAGE_KIND,
-									provider: PROVIDER_NAME,
-									model: model.id,
-									usage: fullUsage,
-								});
-							} catch (err: any) {
-								const msg = err instanceof Error ? err.message : String(err);
-								const warning = `Failed to record cancelled agy usage: ${msg}`;
-								if (activeCtx?.hasUI) activeCtx.ui.notify(warning, "warning");
-								else process.stderr.write(`[pi-gravity] ${warning}\n`);
-							}
+							recordUsage(model.id, fullUsage, "cancelled agy usage");
 						}
 					}
 					return;
@@ -1148,28 +1144,20 @@ export default function (pi: ExtensionAPI) {
 				const { usage, extraUsage } = splitAgyUsage(res?.usage, turn.contextUsed);
 				finalOutput.usage = usage;
 
-				if (extraUsage) {
-					pi.appendUsage({
-						kind: USAGE_KIND,
-						provider: PROVIDER_NAME,
-						model: model.id,
-						usage: extraUsage,
-					});
-				}
+				if (extraUsage) recordUsage(model.id, extraUsage, "multi-round agy usage");
 
 				const aborted = turn.signal?.aborted ?? false;
 				const stopReason = aborted ? "aborted" : mapStopReason(res?.stopReason);
 				finalOutput.stopReason = stopReason;
 
+				clearWidget();
+				flushTurnActions(turn, finalOutput.timestamp, stopReason === "aborted");
 				if (stopReason === "aborted") {
 					finalOutput.errorMessage = "Request was aborted";
 					finalStream.push({ type: "error", reason: "aborted", error: finalOutput });
 					finalStream.end();
 					return;
 				}
-
-				clearWidget();
-				flushTurnActions(turn, finalOutput.timestamp);
 
 				const piSessionId = activeCtx?.sessionManager.getSessionId();
 				if (!isSummaryCall && piSessionId) {
