@@ -44,6 +44,7 @@ export interface AgyToolRecord {
 	kind?: string;
 	status?: string;
 	target?: string;
+	filePath?: string;
 	exitCode?: number;
 	outputPreview?: string;
 	durationMs?: number;
@@ -52,6 +53,8 @@ export interface AgyToolRecord {
 export interface AgyActionsEntryData {
 	assistantTimestamp: number;
 	tools: AgyToolRecord[];
+	// Successful paths not already represented by a stored card of the same operation kind.
+	extraFileOps?: Partial<Record<keyof CompactionFileOpsLike, string[]>>;
 	totalCount?: number;
 	durationMs?: number;
 }
@@ -355,4 +358,74 @@ export function injectAgyActionsForHandoff<T extends Message | { role: string }>
 		return { ...m, content: [...m.content, { type: "text" as const, text: summary }] } as T;
 	});
 	return changed ? next : undefined;
+}
+
+export interface CompactionFileOpsLike {
+	read: Set<string>;
+	written: Set<string>;
+	edited: Set<string>;
+}
+
+/**
+ * Classify a completed, successful agy tool record into Pi's compaction file operation kind,
+ * or `undefined` if failed, unfinished, or not a file read/write/edit tool.
+ */
+export function getAgyFileOpKind(tool: AgyToolRecord): keyof CompactionFileOpsLike | undefined {
+	const succeeded = tool.status === "completed" && (tool.exitCode === undefined || tool.exitCode === 0);
+	if (!succeeded) return undefined;
+	if (tool.name === "write_file") return "written";
+	if (tool.kind === "edit" || tool.name === "edit_file") return "edited";
+	if (tool.kind === "read" || tool.name === "read_file") return "read";
+	return undefined;
+}
+
+export function collectExtraFileOps(tools: readonly AgyToolRecord[], storedCount: number): AgyActionsEntryData["extraFileOps"] {
+	if (tools.length <= storedCount) return undefined;
+	const seen: CompactionFileOpsLike = { read: new Set(), written: new Set(), edited: new Set() };
+	let extra: AgyActionsEntryData["extraFileOps"];
+	for (const [i, tool] of tools.entries()) {
+		const op = getAgyFileOpKind(tool);
+		const path = tool.filePath;
+		if (!op || !path || seen[op].has(path)) continue;
+		seen[op].add(path);
+		if (i >= storedCount) {
+			extra ??= {};
+			(extra[op] ??= []).push(path);
+		}
+	}
+	return extra;
+}
+
+/**
+ * Populate Pi's compaction `fileOps` sets from `pi-gravity-actions` entries matching the
+ * agy assistant messages selected by Pi for summarization (`messagesToSummarize` and
+ * `turnPrefixMessages`), so multi-compaction kept tails are preserved accurately.
+ */
+export function collectCompactionAgyFileOps(
+	branchEntries: readonly SessionEntryLike[],
+	summarizedMessages: readonly (Message | { role: string })[],
+	actionsEntryType: string,
+	providerName: string,
+	fileOps: CompactionFileOpsLike,
+): void {
+	const timestamps = new Set<number>();
+	for (const msg of summarizedMessages) {
+		if (isAgyAssistant(msg, providerName)) timestamps.add(msg.timestamp);
+	}
+	if (timestamps.size === 0) return;
+
+	for (const entry of branchEntries) {
+		if (entry.type !== "custom" || entry.customType !== actionsEntryType) continue;
+		const data = entry.data as AgyActionsEntryData | undefined;
+		if (typeof data?.assistantTimestamp !== "number" || !timestamps.has(data.assistantTimestamp)) continue;
+		if (!Array.isArray(data.tools)) continue;
+		for (const tool of data.tools) {
+			const op = getAgyFileOpKind(tool);
+			if (!op || typeof tool.filePath !== "string" || !tool.filePath) continue;
+			fileOps[op].add(tool.filePath);
+		}
+		for (const op of ["read", "written", "edited"] as const) {
+			for (const path of data.extraFileOps?.[op] ?? []) fileOps[op].add(path);
+		}
+	}
 }

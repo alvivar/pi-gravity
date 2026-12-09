@@ -33,6 +33,9 @@ import {
 	buildNextSyncState,
 	buildPromptPlan,
 	collectBranchAgyActions,
+	collectCompactionAgyFileOps,
+	collectExtraFileOps,
+	getAgyFileOpKind,
 	injectAgyActionsForHandoff,
 	resolveBranchSyncState,
 } from "./context-sync.ts";
@@ -647,6 +650,15 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_e, ctx) => reconstruct(ctx));
 	pi.on("session_tree", async (_e, ctx) => reconstruct(ctx));
+	pi.on("session_before_compact", async (event) => {
+		collectCompactionAgyFileOps(
+			event.branchEntries,
+			[...event.preparation.messagesToSummarize, ...event.preparation.turnPrefixMessages],
+			ACTIONS_ENTRY_TYPE,
+			PROVIDER_NAME,
+			event.preparation.fileOps,
+		);
+	});
 	pi.on("before_agent_start", async (_e, ctx) => {
 		activeCtx = ctx;
 	});
@@ -736,9 +748,15 @@ export default function (pi: ExtensionAPI) {
 		const toFlush = onlyFinished ? turn.tools.filter(isToolFinished) : turn.tools;
 		if (toFlush.length === 0) return;
 		const remaining = onlyFinished ? turn.tools.filter((t) => !isToolFinished(t)) : [];
+		const persistedTools = toFlush.slice(0, MAX_STORED_TOOLS).map((t) => {
+			if (t.filePath === undefined || getAgyFileOpKind(t)) return t;
+			const { filePath: _omitted, ...rest } = t;
+			return rest;
+		});
 		pi.appendEntry<AgyActionsEntryData>(ACTIONS_ENTRY_TYPE, {
 			assistantTimestamp,
-			tools: toFlush.slice(0, MAX_STORED_TOOLS),
+			tools: persistedTools,
+			extraFileOps: collectExtraFileOps(toFlush, persistedTools.length),
 			totalCount: toFlush.length,
 			durationMs: Math.max(0, Date.now() - turn.startedAt),
 		});

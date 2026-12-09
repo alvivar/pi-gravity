@@ -33,15 +33,25 @@ const MAX_PREVIEW_LINES = 6;
 const MAX_PREVIEW_CHARS = 400;
 const MAX_TARGET_CHARS = 200;
 
-function normalizePath(rawPath: string, cwd: string): string {
-	// agy on Windows sometimes prefixes absolute paths with a leading slash ("/C:/...").
-	let p = rawPath.trim();
-	if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);
-	const rel = path.relative(cwd, p);
-	if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-		return rel.replace(/\\/g, "/");
-	}
-	return p.replace(/\\/g, "/");
+/**
+ * Normalize a file path for exact machine-readable tracking (`AgyToolRecord.filePath`):
+ * resolves relative paths against the session `cwd` (never `process.cwd()`), preserves POSIX
+ * filename characters (trailing spaces, backslashes), and converts separators / strips the
+ * leading `/C:/` quirk only on Windows.
+ */
+export function normalizeFilePath(
+	rawPath: string,
+	cwd: string,
+	pathMod: Pick<typeof path, "sep" | "relative" | "resolve" | "isAbsolute"> = path,
+): string {
+	const isWin = pathMod.sep === "\\";
+	let p = rawPath;
+	if (isWin && /^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);
+	const resolved = pathMod.isAbsolute(p) ? p : pathMod.resolve(cwd, p);
+	const rel = pathMod.relative(cwd, resolved);
+	const insideCwd = rel !== "" && rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
+	const out = insideCwd ? rel : resolved;
+	return isWin ? out.replace(/\\/g, "/") : out;
 }
 
 function singleLine(text: string): string {
@@ -91,13 +101,13 @@ function resolveVerb(kind?: string, name?: string): string {
 	return kind || "tool";
 }
 
-function extractTarget(u: any, cwd: string): string | undefined {
+function extractTargetInfo(u: any, cwd: string): { target?: string; filePath?: string } {
 	const input = (u.rawInput && typeof u.rawInput === "object" ? u.rawInput : u.args) as Record<string, any> | undefined;
 	if (typeof input?.CommandLine === "string" && input.CommandLine.trim()) {
-		return clipInline(input.CommandLine);
+		return { target: clipInline(input.CommandLine) };
 	}
 	if (typeof input?.command === "string" && input.command.trim()) {
-		return clipInline(input.command);
+		return { target: clipInline(input.command) };
 	}
 
 	const rawPath: string | undefined =
@@ -106,30 +116,34 @@ function extractTarget(u: any, cwd: string): string | undefined {
 		(typeof u.locations?.[0]?.path === "string" && u.locations[0].path) ||
 		undefined;
 	if (rawPath) {
-		const display = normalizePath(rawPath, cwd);
+		const filePath = normalizeFilePath(rawPath, cwd);
 		const start = typeof input?.StartLine === "number" ? input.StartLine : undefined;
 		const end = typeof input?.EndLine === "number" ? input.EndLine : undefined;
-		if (start !== undefined && end !== undefined) return clipInline(`${display}:${start}-${end}`);
-		if (start !== undefined) return clipInline(`${display}:${start}`);
-		return clipInline(display);
+		const display =
+			start !== undefined && end !== undefined
+				? `${filePath}:${start}-${end}`
+				: start !== undefined
+					? `${filePath}:${start}`
+					: filePath;
+		return { target: clipInline(display), filePath };
 	}
 
 	if (typeof input?.Action === "string" && input.Action.trim()) {
 		const action = input.Action.trim();
 		const taskId = typeof input?.TaskId === "string" && input.TaskId.trim() ? ` ${input.TaskId.trim()}` : "";
-		return clipInline(`${action}${taskId}`);
+		return { target: clipInline(`${action}${taskId}`) };
 	}
 
-	if (typeof input?.Query === "string" && input.Query.trim()) return clipInline(input.Query);
-	if (typeof input?.query === "string" && input.query.trim()) return clipInline(input.query);
-	if (typeof input?.Pattern === "string" && input.Pattern.trim()) return clipInline(input.Pattern);
-	return undefined;
+	if (typeof input?.Query === "string" && input.Query.trim()) return { target: clipInline(input.Query) };
+	if (typeof input?.query === "string" && input.query.trim()) return { target: clipInline(input.query) };
+	if (typeof input?.Pattern === "string" && input.Pattern.trim()) return { target: clipInline(input.Pattern) };
+	return {};
 }
 
 function formatDisplayTitle(rawTitle: unknown, cwd: string): string | undefined {
 	if (typeof rawTitle !== "string" || !rawTitle.trim()) return undefined;
 	const cleaned = rawTitle.replace(/^File\s+/, "").replace(/^Run\s+/, "");
-	return /^(\/?[A-Za-z]:[\\/]|\/)/.test(cleaned) ? clipInline(normalizePath(cleaned, cwd)) : clipInline(cleaned);
+	return /^(\/?[A-Za-z]:[\\/]|\/)/.test(cleaned) ? clipInline(normalizeFilePath(cleaned.trim(), cwd)) : clipInline(cleaned);
 }
 
 function extractOutputPreview(u: any): string | undefined {
@@ -178,7 +192,7 @@ export function upsertAcpToolRecord(
 	const rawKind = typeof update.kind === "string" && update.kind ? update.kind : undefined;
 	const rawTitle = formatDisplayTitle(update.title, cwd);
 	const rawStatus = typeof update.status === "string" && update.status ? update.status : undefined;
-	const target = extractTarget(update, cwd);
+	const { target, filePath } = extractTargetInfo(update, cwd);
 	const exitCode = typeof update.rawOutput?.exit_code === "number" ? update.rawOutput.exit_code : undefined;
 	const outputPreview = extractOutputPreview(update);
 
@@ -189,6 +203,7 @@ export function upsertAcpToolRecord(
 		record = {
 			id,
 			...(target ? { target } : { title: rawTitle || (rawName ? clipInline(rawName) : "tool") }),
+			...(filePath ? { filePath } : {}),
 			...(rawName ? { name: rawName } : {}),
 			...(rawKind ? { kind: rawKind } : {}),
 			status: rawStatus || "in_progress",
@@ -198,6 +213,7 @@ export function upsertAcpToolRecord(
 		if (rawName) record.name = rawName;
 		if (rawKind) record.kind = rawKind;
 		if (rawStatus) record.status = rawStatus;
+		if (filePath) record.filePath = filePath;
 		if (target) {
 			record.target = target;
 			delete record.title;
