@@ -23,7 +23,7 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { AcpClient, resolveAgyBinary } from "./acp-client.ts";
+import { AcpClient, resolveAgyBinary, waitForSetup } from "./acp-client.ts";
 import {
 	type AgyActionsEntryData,
 	type AgySyncState,
@@ -624,6 +624,11 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	function warn(message: string): void {
+		if (activeCtx?.hasUI) activeCtx.ui.notify(message, "warning");
+		else process.stderr.write(`[pi-gravity] ${message}\n`);
+	}
+
 	function isToolFinished(t: AgyToolRecord): boolean {
 		return t.status === "completed" || t.status === "failed";
 	}
@@ -787,7 +792,7 @@ export default function (pi: ExtensionAPI) {
 			: { outcome: { outcome: "cancelled" } };
 	}
 
-	async function getClient(cwd: string): Promise<AcpClient> {
+	async function getClient(cwd: string, signal?: AbortSignal): Promise<AcpClient> {
 		if (client?.isAlive && clientCwd === cwd) return client;
 		if (starting && clientCwd === cwd) return starting;
 		resetClient();
@@ -801,7 +806,7 @@ export default function (pi: ExtensionAPI) {
 				sessionConfigs.clear();
 			}
 		};
-		starting = c.start().then(
+		starting = c.start(signal).then(
 			() => {
 				client = c;
 				starting = undefined;
@@ -822,6 +827,7 @@ export default function (pi: ExtensionAPI) {
 		mode: "continue" | "fresh",
 		mcpServers: any[],
 		mcpKey: string,
+		signal?: AbortSignal,
 	): Promise<{ sessionId: string; resumed: boolean }> {
 		if (mode === "continue" && syncState?.sessionId && syncState.cwd === cwd) {
 			const existing = sessionConfigs.get(syncState.sessionId);
@@ -841,22 +847,31 @@ export default function (pi: ExtensionAPI) {
 				if (caps.loadSession) {
 					attempts.push(["session/load", { sessionId: syncState.sessionId, cwd, mcpServers }]);
 				}
+				const unexpectedErrors: string[] = [];
+				let sessionMissing = false;
 				for (const [method, params] of attempts) {
 					try {
 						replaying = true;
-						const res: any = await c.request(method, params);
+						const res: any = await c.request(method, params, signal);
 						updateSessionConfig(syncState.sessionId, res?.configOptions, mcpKey);
 						return { sessionId: syncState.sessionId, resumed: true };
-					} catch {
-						// try next method or fall through to a fresh session
+					} catch (err: any) {
+						if (signal?.aborted) throw err;
+						if (err?.code === ACP_NOT_FOUND_CODE) sessionMissing = true;
+						else unexpectedErrors.push(err instanceof Error ? err.message : String(err));
 					} finally {
 						replaying = false;
 					}
 				}
+				// agy can fail resume generically for a missing session. If either method confirms
+				// not-found, starting fresh is expected; suppress the other method’s error too.
+				if (!sessionMissing && unexpectedErrors.length > 0) {
+					warn(`Could not restore the agy session; starting a fresh session with branch history. ${unexpectedErrors.join("; ")}`);
+				}
 			}
 		}
 
-		const res: any = await c.request("session/new", { cwd, mcpServers });
+		const res: any = await c.request("session/new", { cwd, mcpServers }, signal);
 		const sessionId = String(res.sessionId);
 		updateSessionConfig(sessionId, res?.configOptions, mcpKey);
 		return { sessionId, resumed: false };
@@ -867,6 +882,7 @@ export default function (pi: ExtensionAPI) {
 		sessionId: string,
 		modelId: string,
 		reasoning: ThinkingLevel | undefined,
+		signal?: AbortSignal,
 	): Promise<void> {
 		let cfg = sessionConfigs.get(sessionId) ?? updateSessionConfig(sessionId);
 
@@ -875,7 +891,7 @@ export default function (pi: ExtensionAPI) {
 				sessionId,
 				configId: "model",
 				value: modelId,
-			});
+			}, signal);
 			cfg = updateSessionConfig(sessionId, res?.configOptions);
 			cfg.model = modelId;
 		}
@@ -886,7 +902,7 @@ export default function (pi: ExtensionAPI) {
 				sessionId,
 				configId: "thought_level",
 				value: targetThought,
-			});
+			}, signal);
 			cfg = updateSessionConfig(sessionId, res?.configOptions);
 			cfg.thought = targetThought;
 		}
@@ -1016,7 +1032,8 @@ export default function (pi: ExtensionAPI) {
 				if (options?.signal?.aborted) throw new Error("Request was aborted");
 
 				let plan = buildPromptPlan(context.messages, isSummaryCall ? undefined : syncState, cwd);
-				const c = await getClient(cwd);
+				const signal = options?.signal;
+				const c = await getClient(cwd, signal);
 
 				let mcpKey = "";
 				let mcpServers: any[] = [];
@@ -1027,7 +1044,7 @@ export default function (pi: ExtensionAPI) {
 					if (bridged.length > 0) mcpServers = [await mcpBridge.getServerConfig()];
 				}
 
-				let session = await ensureAcpSession(c, cwd, isSummaryCall ? "fresh" : plan.mode, mcpServers, mcpKey);
+				let session = await ensureAcpSession(c, cwd, isSummaryCall ? "fresh" : plan.mode, mcpServers, mcpKey, signal);
 				sessionId = session.sessionId;
 				// If resume/load fell back to a new session (or tools changed), send full history instead of only the delta.
 				if (!isSummaryCall && plan.mode === "continue" && !session.resumed) {
@@ -1035,16 +1052,21 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				try {
-					await applyModelAndThinking(c, sessionId, model.id, options?.reasoning);
+					await applyModelAndThinking(c, sessionId, model.id, options?.reasoning, signal);
 				} catch (err: any) {
+					if (signal?.aborted) {
+						// The server may have applied a setting even if we never received its reply.
+						sessionConfigs.delete(sessionId);
+						throw err;
+					}
 					if (err?.code !== ACP_NOT_FOUND_CODE || !session.resumed || isSummaryCall) throw err;
 					// Cached ACP session vanished (e.g. `agy conversations clean` while Pi was open); recover cleanly.
 					sessionConfigs.delete(sessionId);
 					syncState = undefined;
 					plan = buildPromptPlan(context.messages, undefined, cwd);
-					session = await ensureAcpSession(c, cwd, "fresh", mcpServers, mcpKey);
+					session = await ensureAcpSession(c, cwd, "fresh", mcpServers, mcpKey, signal);
 					sessionId = session.sessionId;
-					await applyModelAndThinking(c, sessionId, model.id, options?.reasoning);
+					await applyModelAndThinking(c, sessionId, model.id, options?.reasoning, signal);
 				}
 
 				const promptBlocks = isSummaryCall
@@ -1058,8 +1080,9 @@ export default function (pi: ExtensionAPI) {
 					: plan.prompt;
 
 				let payload: any = { sessionId, prompt: promptBlocks };
-				if (options?.onPayload) {
-					const replaced = await options.onPayload(payload, model);
+				const onPayload = options?.onPayload;
+				if (onPayload) {
+					const replaced = await waitForSetup(signal, () => onPayload(payload, model));
 					if (replaced && typeof replaced === "object") payload = replaced;
 				}
 				if (options?.signal?.aborted) throw new Error("Request was aborted");
