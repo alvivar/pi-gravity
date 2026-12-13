@@ -36,8 +36,10 @@ import {
 	collectBranchAgyActions,
 	collectCompactionAgyFileOps,
 	collectExtraFileOps,
+	countAgyToolOutcomes,
 	getAgyFileOpKind,
 	injectAgyActionsForHandoff,
+	isAgyToolFinished,
 	resolveBranchSyncState,
 } from "./context-sync.ts";
 import { MCP_SERVER_NAME, McpBridge, type McpToolResult, selectBridgedTools, toolSetKey } from "./mcp-bridge.ts";
@@ -727,34 +729,41 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	function isToolFinished(t: AgyToolRecord): boolean {
-		return t.status === "completed" || t.status === "failed";
-	}
-
-	function flushTurnActions(turn: ActiveTurn, assistantTimestamp: number, onlyFinished = false): void {
+	function flushTurnActions(turn: ActiveTurn, onlyFinished = false): void {
 		if (turn.isSummaryCall || turn.tools.length === 0) return;
-		const toFlush = onlyFinished ? turn.tools.filter(isToolFinished) : turn.tools;
+		const toFlush = onlyFinished ? turn.tools.filter(isAgyToolFinished) : turn.tools;
 		if (toFlush.length === 0) return;
-		const remaining = onlyFinished ? turn.tools.filter((t) => !isToolFinished(t)) : [];
+		const counts = toFlush.length > MAX_STORED_TOOLS ? countAgyToolOutcomes(toFlush) : undefined;
 		const persistedTools = toFlush.slice(0, MAX_STORED_TOOLS).map((t) => {
 			if (t.filePath === undefined || getAgyFileOpKind(t)) return t;
 			const { filePath: _omitted, ...rest } = t;
 			return rest;
 		});
-		pi.appendEntry<AgyActionsEntryData>(ACTIONS_ENTRY_TYPE, {
-			assistantTimestamp,
-			tools: persistedTools,
-			extraFileOps: collectExtraFileOps(toFlush, persistedTools.length),
-			totalCount: toFlush.length,
-			durationMs: Math.max(0, Date.now() - turn.startedAt),
-		});
-		turn.tools = remaining;
+		// Consume this batch before appending: an error must not retry a possibly written entry.
+		turn.tools = onlyFinished ? turn.tools.filter((t) => !isAgyToolFinished(t)) : [];
 		if (onlyFinished) {
 			for (const t of toFlush) {
 				if (t.id) turn.toolStartTimes.delete(t.id);
 			}
 		} else {
 			turn.toolStartTimes.clear();
+		}
+		pi.appendEntry<AgyActionsEntryData>(ACTIONS_ENTRY_TYPE, {
+			assistantTimestamp: turn.output.timestamp,
+			tools: persistedTools,
+			extraFileOps: collectExtraFileOps(toFlush, persistedTools.length),
+			totalCount: toFlush.length,
+			...counts,
+			durationMs: Math.max(0, Date.now() - turn.startedAt),
+		});
+	}
+
+	function flushInterruptedActions(turn: ActiveTurn): void {
+		if (shuttingDown) return;
+		try {
+			flushTurnActions(turn, true);
+		} catch (err) {
+			warn(`Failed to record finished agy actions: ${err instanceof Error ? err.message : String(err)}`);
 		}
 	}
 
@@ -783,7 +792,7 @@ export default function (pi: ExtensionAPI) {
 			turn.detachAbort?.();
 			turn.detachAbort = undefined;
 			clearWidget();
-			flushTurnActions(turn, turn.output.timestamp, true);
+			flushTurnActions(turn, true);
 			finishedStream.push({ type: "done", reason: "toolUse", message: turn.output });
 			finishedStream.end();
 		} catch (err: any) {
@@ -855,7 +864,9 @@ export default function (pi: ExtensionAPI) {
 				const rawTitle = String(u.title ?? "");
 				const isBridgedMcpTool = rawName === "call_mcp_tool"
 					? u.rawInput?.ServerName === MCP_SERVER_NAME
-					: rawName.startsWith(MCP_TOOL_PREFIX) || rawTitle.includes(MCP_TOOL_PREFIX);
+					: rawName
+						? rawName.startsWith(MCP_TOOL_PREFIX)
+						: rawTitle.startsWith(MCP_TOOL_PREFIX) || rawTitle.startsWith(`Run ${MCP_TOOL_PREFIX}`);
 				const isIgnoredTool =
 					turn.ignoredToolCallIds.has(id) ||
 					isBridgedMcpTool ||
@@ -1226,6 +1237,7 @@ export default function (pi: ExtensionAPI) {
 				const finalStream = turn.stream;
 				const finalOutput = turn.output;
 				if (!finalStream) {
+					flushInterruptedActions(turn);
 					// Turn was cancelled while paused awaiting a Pi MCP toolResult: no final assistant
 					// message will carry usage, so record the full ACP-reported usage directly.
 					if (!shuttingDown && res?.usage) {
@@ -1251,14 +1263,15 @@ export default function (pi: ExtensionAPI) {
 				finalOutput.stopReason = stopReason;
 
 				clearWidget();
-				flushTurnActions(turn, finalOutput.timestamp, stopReason === "aborted");
 				if (stopReason === "aborted") {
+					flushInterruptedActions(turn);
 					finalOutput.errorMessage = "Request was aborted";
 					finalStream.push({ type: "error", reason: "aborted", error: finalOutput });
 					finalStream.end();
 					return;
 				}
 
+				flushTurnActions(turn);
 				const piSessionId = activeCtx?.sessionManager.getSessionId();
 				if (!isSummaryCall && piSessionId) {
 					syncState = buildNextSyncState(turn.contextMessages, finalOutput, sessionId, cwd, piSessionId);
@@ -1278,11 +1291,12 @@ export default function (pi: ExtensionAPI) {
 				if (errTurn) {
 					rejectPendingMcpCalls(errTurn, "agy turn failed");
 					closeOpenBlock(errTurn);
+					flushInterruptedActions(errTurn);
 				}
 				if (errStream) {
 					const aborted = (errTurn?.signal ?? options?.signal)?.aborted ?? false;
 					errOutput.stopReason = aborted ? "aborted" : "error";
-					errOutput.errorMessage = err instanceof Error ? err.message : String(err);
+					errOutput.errorMessage = aborted ? "Request was aborted" : err instanceof Error ? err.message : String(err);
 					errStream.push({ type: "error", reason: errOutput.stopReason, error: errOutput });
 					errStream.end();
 				}
