@@ -11,7 +11,7 @@ type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; method: 
 export type NotificationHandler = (method: string, params: any) => void;
 export type RequestHandler = (method: string, params: any) => Promise<any>;
 
-const CLIENT_VERSION: string = (() => {
+export const PACKAGE_VERSION: string = (() => {
 	const parsed = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 	if (typeof parsed?.version !== "string" || !parsed.version.trim()) {
 		throw new Error("pi-gravity package.json is missing a valid version");
@@ -104,7 +104,7 @@ export class AcpClient {
 			protocolVersion: 1,
 			// agy executes its own local tools rather than delegating FS/terminal calls to the client.
 			clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-			clientInfo: { name: "pi-gravity", version: CLIENT_VERSION },
+			clientInfo: { name: "pi-gravity", version: PACKAGE_VERSION },
 		}, signal);
 	}
 

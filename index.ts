@@ -5,6 +5,7 @@
  * Env: AGY_BIN (optional path to the `agy` binary).
  */
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	type Api,
 	type AssistantMessage,
@@ -548,7 +549,6 @@ export default function (pi: ExtensionAPI) {
 	let activeTurn: ActiveTurn | undefined;
 	// Suppresses historical session/update notifications replayed during session/resume or session/load.
 	let replaying = false;
-	let nextMcpCallSeq = 1;
 
 	const mcpBridge = new McpBridge((name, args) => handleBridgedToolCall(name, args));
 
@@ -823,7 +823,7 @@ export default function (pi: ExtensionAPI) {
 			});
 		}
 		return new Promise<McpToolResult>((resolve, reject) => {
-			const callId = `pi_mcp_${nextMcpCallSeq++}`;
+			const callId = `pi_mcp_${randomUUID()}`;
 			turn.queuedMcpCalls.push({ callId, name, args, resolve, reject });
 			scheduleMcpFlush(turn);
 		});
