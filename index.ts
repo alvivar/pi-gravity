@@ -146,7 +146,7 @@ const BUILTIN_REFERENCE_MODELS: ReadonlyMap<string, Model<Api>> = (() => {
 	return map;
 })();
 
-export function resolveReferenceModel(
+function resolveReferenceModel(
 	modelId: string,
 	registryModels?: readonly Model<Api>[],
 ): Model<Api> | undefined {
@@ -241,11 +241,11 @@ export function fromStoredModels(
 	return models;
 }
 
-export function isCatalogFresh(stored: Readonly<ModelsStoreEntry> | undefined, now = Date.now()): boolean {
+function isCatalogFresh(stored: Readonly<ModelsStoreEntry> | undefined, now = Date.now()): boolean {
 	return typeof stored?.checkedAt === "number" && now - stored.checkedAt < CATALOG_TTL_MS;
 }
 
-export function resolveThoughtLevel(
+function resolveThoughtLevel(
 	requested: ThinkingLevel | undefined,
 	available: AcpThoughtLevel[],
 ): AcpThoughtLevel | undefined {
@@ -287,38 +287,27 @@ function resolveScaledOccupancy(rawPrompt: number, used: number): number | undef
  * aggregate (`extraUsage` or paused-cancel `fullUsage`), select any input-size pricing tier from
  * single-round window occupancy rather than the summed multi-round total.
  */
-export function priceAgyUsage(
+function priceAgyUsage(
 	usage: AssistantMessage["usage"],
 	model: Model<Api>,
 	tierPromptTokens?: number,
-): AssistantMessage["usage"] {
+): void {
 	const tiers = model.cost.tiers;
-	if (tierPromptTokens !== undefined && tiers && tiers.length > 0) {
-		let rates: Pick<Model<Api>["cost"], "input" | "output" | "cacheRead" | "cacheWrite" | "imageOutput"> = model.cost;
-		let matchedThreshold = -1;
-		for (const tier of tiers) {
-			if (tierPromptTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
-				rates = tier;
-				matchedThreshold = tier.inputTokensAbove;
-			}
-		}
-		calculateCost(
-			{
-				...model,
-				cost: {
-					input: rates.input,
-					output: rates.output,
-					cacheRead: rates.cacheRead,
-					cacheWrite: rates.cacheWrite,
-					...(rates.imageOutput !== undefined ? { imageOutput: rates.imageOutput } : {}),
-				},
-			},
-			usage,
-		);
-		return usage;
+	if (tierPromptTokens === undefined || !tiers?.length) {
+		calculateCost(model, usage);
+		return;
 	}
-	calculateCost(model, usage);
-	return usage;
+
+	let rates = model.cost;
+	let matchedThreshold = -1;
+	for (const tier of tiers) {
+		if (tierPromptTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
+			rates = tier;
+			matchedThreshold = tier.inputTokensAbove;
+		}
+	}
+	const { input, output, cacheRead, cacheWrite } = rates;
+	calculateCost({ ...model, cost: { input, output, cacheRead, cacheWrite } }, usage);
 }
 
 /**
@@ -379,10 +368,6 @@ export function splitAgyUsage(
 		if (extraUsage) priceAgyUsage(extraUsage, model, scaledUsed);
 	}
 	return { usage, extraUsage };
-}
-
-export function normalizeAgyUsage(rawUsage: any, contextUsed?: number): AssistantMessage["usage"] {
-	return splitAgyUsage(rawUsage, contextUsed).usage;
 }
 
 function formatResetDuration(resetTime: unknown, nowMs: number): string {
@@ -521,7 +506,7 @@ function toolResultToMcp(msg: ToolResultMessage): McpToolResult {
 	return { content, isError: msg.isError };
 }
 
-export function findContinuationResults(
+function findContinuationResults(
 	messages: Message[],
 	awaitingIds: ReadonlySet<string>,
 ): { results: ToolResultMessage[]; steeredContent: McpToolResult["content"] } {
