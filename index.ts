@@ -1,7 +1,7 @@
 /**
  * pi-gravity — bridges Google Antigravity CLI (`agy acp`) into Pi as a model provider.
- * agy runs its own coding tools internally (`--dangerously-skip-permissions` to match Pi),
- * while Pi extension tools (e.g. pi-link) are bridged via a local MCP server into Pi's native tool loop.
+ * `--dangerously-skip-permissions` disables permission prompts for agy's internal tools.
+ * These bypass Pi's `tool_call` hooks. Pi extension tools run in Pi's native tool loop via a local MCP bridge.
  * Env: AGY_BIN (optional path to the `agy` binary).
  */
 import { execFile } from "node:child_process";
@@ -12,8 +12,8 @@ import {
 	type AssistantMessageEventStream,
 	calculateCost,
 	createAssistantMessageEventStream,
-	getCurrentSystemPrompt,
-	getCurrentTools,
+	getCurrentSystemMessage,
+	getSystemMessageText,
 	type JsonObject,
 	type Message,
 	type Model,
@@ -85,6 +85,7 @@ interface SessionConfig {
 	thought?: string;
 	thoughtOptions: AcpThoughtLevel[];
 	mcpKey: string;
+	deliveredToolListings?: string;
 }
 
 interface PendingMcpCall {
@@ -667,8 +668,9 @@ export default function (pi: ExtensionAPI) {
 		if (!cfg) {
 			cfg = { thoughtOptions: [], mcpKey: mcpKey ?? "" };
 			sessionConfigs.set(sessionId, cfg);
+		} else if (mcpKey !== undefined) {
+			cfg.mcpKey = mcpKey;
 		}
-		if (mcpKey !== undefined) cfg.mcpKey = mcpKey;
 		if (Array.isArray(configOptions)) {
 			for (const opt of configOptions) {
 				if (opt.id === "model" && typeof opt.currentValue === "string") {
@@ -954,6 +956,7 @@ export default function (pi: ExtensionAPI) {
 					return { sessionId: syncState.sessionId, resumed: true };
 				}
 				sessionConfigs.delete(syncState.sessionId);
+				// Best effort: the server may not implement session/close or the old session may be gone.
 				void c.request("session/close", { sessionId: syncState.sessionId }).catch(() => {});
 			} else {
 				const caps = c.initializeResult?.agentCapabilities ?? {};
@@ -981,7 +984,7 @@ export default function (pi: ExtensionAPI) {
 					}
 				}
 				// agy can fail resume generically for a missing session. If either method confirms
-				// not-found, starting fresh is expected; suppress the other method’s error too.
+				// not-found, starting fresh is expected; suppress the other method's error too.
 				if (!sessionMissing && unexpectedErrors.length > 0) {
 					warn(`Could not restore the agy session; starting a fresh session with branch history. ${unexpectedErrors.join("; ")}`);
 				}
@@ -1123,7 +1126,10 @@ export default function (pi: ExtensionAPI) {
 		context: TranscriptContext,
 		options?: SimpleStreamOptions,
 	): AssistantMessageEventStream {
-		const systemPrompt = getCurrentSystemPrompt(context.messages);
+		const system = getCurrentSystemMessage(context.messages);
+		// Keep discovery metadata separate even when a summary request carries these sections.
+		const { codemode, mcp_servers, ...sections } = system?.sections ?? {};
+		const systemPrompt = system ? getSystemMessageText({ ...system, sections }) : undefined;
 		// Compaction and /tree branch summaries are one-off auxiliary calls, not chat turns.
 		const isSummaryCall = systemPrompt?.startsWith(PI_SUMMARY_PROMPT_PREFIX) ?? false;
 
@@ -1155,16 +1161,16 @@ export default function (pi: ExtensionAPI) {
 				let mcpKey = "";
 				let mcpServers: any[] = [];
 				if (!isSummaryCall) {
-					const bridged = selectBridgedTools(getCurrentTools(context.messages));
+					const bridged = selectBridgedTools(system?.toolsAdded ?? []);
 					mcpBridge.setTools(bridged);
 					mcpKey = toolSetKey(bridged);
 					if (bridged.length > 0) mcpServers = [await mcpBridge.getServerConfig()];
 				}
 
-				let session = await ensureAcpSession(c, cwd, isSummaryCall ? "fresh" : plan.mode, mcpServers, mcpKey, signal);
+				let session = await ensureAcpSession(c, cwd, plan.mode, mcpServers, mcpKey, signal);
 				sessionId = session.sessionId;
 				// If resume/load fell back to a new session (or tools changed), send full history instead of only the delta.
-				if (!isSummaryCall && plan.mode === "continue" && !session.resumed) {
+				if (plan.mode === "continue" && !session.resumed) {
 					plan = buildPromptPlan(context.messages, undefined, cwd);
 				}
 
@@ -1176,7 +1182,7 @@ export default function (pi: ExtensionAPI) {
 						sessionConfigs.delete(sessionId);
 						throw err;
 					}
-					if (err?.code !== ACP_NOT_FOUND_CODE || !session.resumed || isSummaryCall) throw err;
+					if (err?.code !== ACP_NOT_FOUND_CODE || !session.resumed) throw err;
 					// Cached ACP session vanished (e.g. `agy conversations clean` while Pi was open); recover cleanly.
 					sessionConfigs.delete(sessionId);
 					syncState = undefined;
@@ -1186,17 +1192,23 @@ export default function (pi: ExtensionAPI) {
 					await applyModelAndThinking(c, sessionId, model.id, options?.reasoning, signal);
 				}
 
-				const promptBlocks = isSummaryCall
-					? [
-							{
-								type: "text" as const,
-								text: `${systemPrompt}\n\nDo NOT use any tools, read files, or run commands. Only output the requested summary text.`,
-							},
-							...plan.prompt,
-						]
-					: plan.prompt;
+				const config = sessionConfigs.get(sessionId)!;
+				const toolListings = [codemode?.trim(), mcp_servers?.trim()].filter(Boolean).join("\n\n");
+				if (isSummaryCall) {
+					plan.prompt.unshift({
+						type: "text",
+						text: `${systemPrompt}\n\nDo NOT use any tools, read files, or run commands. Only output the requested summary text.`,
+					});
+				} else if (toolListings !== (config.deliveredToolListings ?? "")) {
+					plan.prompt.unshift({
+						type: "text",
+						text: toolListings
+							? `<pi_tool_discovery>\nCurrent Pi tool listings (replace previous listings):\n${toolListings}\n</pi_tool_discovery>`
+							: "The previous Pi codemode and MCP server listings are no longer active.",
+					});
+				}
 
-				let payload: any = { sessionId, prompt: promptBlocks };
+				let payload: any = { sessionId, prompt: plan.prompt };
 				const onPayload = options?.onPayload;
 				if (onPayload) {
 					const replaced = await waitForSetup(signal, () => onPayload(payload, model));
@@ -1272,6 +1284,7 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				flushTurnActions(turn);
+				if (!isSummaryCall) config.deliveredToolListings = toolListings;
 				const piSessionId = activeCtx?.sessionManager.getSessionId();
 				if (!isSummaryCall && piSessionId) {
 					syncState = buildNextSyncState(turn.contextMessages, finalOutput, sessionId, cwd, piSessionId);
@@ -1307,6 +1320,7 @@ export default function (pi: ExtensionAPI) {
 				if (activeTurn === turn) activeTurn = undefined;
 				if (isSummaryCall && sessionId && client?.isAlive) {
 					sessionConfigs.delete(sessionId);
+					// Best effort: session/close may be unsupported or the summary session already gone.
 					void client.request("session/close", { sessionId }).catch(() => {});
 				}
 			}
