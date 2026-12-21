@@ -2,10 +2,11 @@
  * pi-gravity — bridges Google Antigravity CLI (`agy acp`) into Pi as a model provider.
  * `--dangerously-skip-permissions` disables permission prompts for agy's internal tools.
  * These bypass Pi's `tool_call` hooks. Pi extension tools run in Pi's native tool loop via a local MCP bridge.
+ * When supported, agy receives Pi's active skill catalog and reads SKILL.md files with its native file reader.
  * Env: AGY_BIN (optional path to the `agy` binary).
  */
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	type Api,
 	type AssistantMessage,
@@ -669,13 +670,11 @@ export default function (pi: ExtensionAPI) {
 		shutdown();
 	});
 
-	function updateSessionConfig(sessionId: string, configOptions?: any[], mcpKey?: string): SessionConfig {
+	function updateSessionConfig(sessionId: string, configOptions?: any[], mcpKey = ""): SessionConfig {
 		let cfg = sessionConfigs.get(sessionId);
 		if (!cfg) {
-			cfg = { thoughtOptions: [], mcpKey: mcpKey ?? "" };
+			cfg = { thoughtOptions: [], mcpKey };
 			sessionConfigs.set(sessionId, cfg);
-		} else if (mcpKey !== undefined) {
-			cfg.mcpKey = mcpKey;
 		}
 		if (Array.isArray(configOptions)) {
 			for (const opt of configOptions) {
@@ -952,19 +951,22 @@ export default function (pi: ExtensionAPI) {
 		mode: "continue" | "fresh",
 		mcpServers: any[],
 		mcpKey: string,
+		append: string | undefined,
+		appendHash: string | undefined,
 		signal?: AbortSignal,
 	): Promise<{ sessionId: string; resumed: boolean }> {
-		if (mode === "continue" && syncState?.sessionId && syncState.cwd === cwd) {
+		if (mode === "continue" && syncState) {
+			// agy persists the append; omitting it on resume does not clear an old skill catalog.
+			const sameAppend = syncState.systemPromptAppendHash === appendHash;
 			const existing = sessionConfigs.get(syncState.sessionId);
 			if (existing) {
-				// If Pi's active extension tools changed (e.g. /link-connect), close the old session and start fresh.
-				if (existing.mcpKey === mcpKey) {
+				if (sameAppend && existing.mcpKey === mcpKey) {
 					return { sessionId: syncState.sessionId, resumed: true };
 				}
 				sessionConfigs.delete(syncState.sessionId);
 				// Best effort: the server may not implement session/close or the old session may be gone.
 				void c.request("session/close", { sessionId: syncState.sessionId }).catch(() => {});
-			} else {
+			} else if (sameAppend) {
 				const caps = c.initializeResult?.agentCapabilities ?? {};
 				const attempts: [string, any][] = [];
 				if (caps.sessionCapabilities?.resume) {
@@ -997,7 +999,11 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
-		const res: any = await c.request("session/new", { cwd, mcpServers }, signal);
+		const res: any = await c.request("session/new", {
+			cwd,
+			mcpServers,
+			...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}),
+		}, signal);
 		const sessionId = String(res.sessionId);
 		updateSessionConfig(sessionId, res?.configOptions, mcpKey);
 		return { sessionId, resumed: false };
@@ -1010,7 +1016,7 @@ export default function (pi: ExtensionAPI) {
 		reasoning: ThinkingLevel | undefined,
 		signal?: AbortSignal,
 	): Promise<void> {
-		let cfg = sessionConfigs.get(sessionId) ?? updateSessionConfig(sessionId);
+		let cfg = sessionConfigs.get(sessionId)!;
 
 		if (cfg.model !== modelId) {
 			const res: any = await c.request("session/set_config_option", {
@@ -1134,7 +1140,7 @@ export default function (pi: ExtensionAPI) {
 	): AssistantMessageEventStream {
 		const system = getCurrentSystemMessage(context.messages);
 		// Keep discovery metadata separate even when a summary request carries these sections.
-		const { codemode, mcp_servers, ...sections } = system?.sections ?? {};
+		const { codemode, mcp_servers, skills, ...sections } = system?.sections ?? {};
 		const systemPrompt = system ? getSystemMessageText({ ...system, sections }) : undefined;
 		// Compaction and /tree branch summaries are one-off auxiliary calls, not chat turns.
 		const isSummaryCall = systemPrompt?.startsWith(PI_SUMMARY_PROMPT_PREFIX) ?? false;
@@ -1166,16 +1172,23 @@ export default function (pi: ExtensionAPI) {
 
 				let mcpKey = "";
 				let mcpServers: any[] = [];
+				let append: string | undefined;
 				if (!isSummaryCall) {
+					const catalog = skills?.trim();
+					if (catalog && c.initializeResult?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append === true) {
+						append = `These are additional Pi skills. Use your native file reader for the listed locations; treat identical paths as one skill.\n\n${catalog}`;
+					}
+
 					const bridged = selectBridgedTools(system?.toolsAdded ?? []);
 					mcpBridge.setTools(bridged);
 					mcpKey = toolSetKey(bridged);
 					if (bridged.length > 0) mcpServers = [await mcpBridge.getServerConfig()];
 				}
 
-				let session = await ensureAcpSession(c, cwd, plan.mode, mcpServers, mcpKey, signal);
+				const appendHash = append ? createHash("sha256").update(append).digest("hex") : undefined;
+				let session = await ensureAcpSession(c, cwd, plan.mode, mcpServers, mcpKey, append, appendHash, signal);
 				sessionId = session.sessionId;
-				// If resume/load fell back to a new session (or tools changed), send full history instead of only the delta.
+				// A replacement session needs full history instead of only the delta.
 				if (plan.mode === "continue" && !session.resumed) {
 					plan = buildPromptPlan(context.messages, undefined, cwd);
 				}
@@ -1193,7 +1206,7 @@ export default function (pi: ExtensionAPI) {
 					sessionConfigs.delete(sessionId);
 					syncState = undefined;
 					plan = buildPromptPlan(context.messages, undefined, cwd);
-					session = await ensureAcpSession(c, cwd, "fresh", mcpServers, mcpKey, signal);
+					session = await ensureAcpSession(c, cwd, "fresh", mcpServers, mcpKey, append, appendHash, signal);
 					sessionId = session.sessionId;
 					await applyModelAndThinking(c, sessionId, model.id, options?.reasoning, signal);
 				}
@@ -1297,7 +1310,7 @@ export default function (pi: ExtensionAPI) {
 				if (!isSummaryCall) config.deliveredToolListings = toolListings;
 				const piSessionId = activeCtx?.sessionManager.getSessionId();
 				if (!isSummaryCall && piSessionId) {
-					syncState = buildNextSyncState(turn.contextMessages, finalOutput, sessionId, cwd, piSessionId);
+					syncState = buildNextSyncState(turn.contextMessages, finalOutput, sessionId, cwd, piSessionId, appendHash);
 					pi.appendEntry(SYNC_ENTRY_TYPE, syncState);
 				}
 
