@@ -650,6 +650,12 @@ export default function (pi: ExtensionAPI) {
 			event.preparation.fileOps,
 		);
 	});
+	pi.on("session_compact", async () => {
+		// An external compaction can keep the tool result without updating the paused agy session.
+		if (activeTurn && activeTurn.awaitingResults.size > 0) {
+			cancelActiveTurn("Pi compacted the conversation while agy was waiting for a tool result");
+		}
+	});
 	pi.on("before_agent_start", async (_e, ctx) => {
 		activeCtx = ctx;
 	});
@@ -1234,6 +1240,10 @@ export default function (pi: ExtensionAPI) {
 					queuedMcpCalls: [],
 					awaitingResults: new Map(),
 				};
+				// Keep the paused turn resumable until the summary is ready to take its place.
+				if (isSummaryCall && activeTurn && activeTurn.awaitingResults.size > 0) {
+					cancelActiveTurn("Starting a summary while agy was waiting for a Pi tool result");
+				}
 				activeTurn = turn;
 				attachAbort(turn, options?.signal);
 
@@ -1316,8 +1326,10 @@ export default function (pi: ExtensionAPI) {
 			} finally {
 				turn?.detachAbort?.();
 				if (turn) rejectPendingMcpCalls(turn, "agy turn ended");
-				clearWidget();
-				if (activeTurn === turn) activeTurn = undefined;
+				if (turn && activeTurn === turn) {
+					clearWidget();
+					activeTurn = undefined;
+				}
 				if (isSummaryCall && sessionId && client?.isAlive) {
 					sessionConfigs.delete(sessionId);
 					// Best effort: session/close may be unsupported or the summary session already gone.
